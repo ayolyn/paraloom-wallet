@@ -129,4 +129,56 @@ describe("encrypted swap outputs storage (#298)", () => {
     await dismissSwapOutput(FRESH_ADDR)
     expect(await listSwapOutputs()).toHaveLength(0)
   })
+
+  it("serializes concurrent saveSwapOutput and dismissSwapOutput calls without losing fresh keys", async () => {
+    // Wrap chrome.storage.local.get/set with an async tick so unserialized
+    // read-modify-write calls would read the same stale snapshot and clobber
+    // each other's fresh keys.
+    const origGet = chrome.storage.local.get.bind(chrome.storage.local)
+    const origSet = chrome.storage.local.set.bind(chrome.storage.local)
+    chrome.storage.local.get = async (keys) => {
+      await new Promise((r) => setTimeout(r, 5))
+      return origGet(keys)
+    }
+    chrome.storage.local.set = async (items) => {
+      await new Promise((r) => setTimeout(r, 5))
+      return origSet(items)
+    }
+
+    const addrA = "FreshAddrA111111111111111111111111111111111"
+    const addrB = "FreshAddrB222222222222222222222222222222222"
+    const addrC = "FreshAddrC333333333333333333333333333333333"
+    const secretA = "11".repeat(64)
+    const secretB = "22".repeat(64)
+    const secretC = "33".repeat(64)
+
+    // Fire three concurrent upserts for distinct fresh addresses
+    await Promise.all([
+      saveSwapOutput(sampleSwapOutput({ freshAddress: addrA, freshSecretKeyHex: secretA, outAmount: 100 })),
+      saveSwapOutput(sampleSwapOutput({ freshAddress: addrB, freshSecretKeyHex: secretB, outAmount: 200 })),
+      saveSwapOutput(sampleSwapOutput({ freshAddress: addrC, freshSecretKeyHex: secretC, outAmount: 300 }))
+    ])
+
+    const afterSaves = await listSwapOutputs()
+    expect(afterSaves).toHaveLength(3)
+    expect(afterSaves.map((o) => o.freshAddress).sort()).toEqual([addrA, addrB, addrC].sort())
+    expect(afterSaves.find((o) => o.freshAddress === addrA)?.freshSecretKeyHex).toBe(secretA)
+    expect(afterSaves.find((o) => o.freshAddress === addrB)?.freshSecretKeyHex).toBe(secretB)
+    expect(afterSaves.find((o) => o.freshAddress === addrC)?.freshSecretKeyHex).toBe(secretC)
+
+    // Concurrently dismiss addrA while updating addrB and inserting addrD
+    const addrD = "FreshAddrD444444444444444444444444444444444"
+    const secretD = "44".repeat(64)
+    await Promise.all([
+      dismissSwapOutput(addrA),
+      saveSwapOutput(sampleSwapOutput({ freshAddress: addrB, freshSecretKeyHex: secretB, outAmount: 250, swapSignature: "sig-b" })),
+      saveSwapOutput(sampleSwapOutput({ freshAddress: addrD, freshSecretKeyHex: secretD, outAmount: 400 }))
+    ])
+
+    const finalOutputs = await listSwapOutputs()
+    expect(finalOutputs.map((o) => o.freshAddress).sort()).toEqual([addrB, addrC, addrD].sort())
+    expect(finalOutputs.find((o) => o.freshAddress === addrB)?.outAmount).toBe(250)
+    expect(finalOutputs.find((o) => o.freshAddress === addrB)?.swapSignature).toBe("sig-b")
+    expect(finalOutputs.find((o) => o.freshAddress === addrD)?.freshSecretKeyHex).toBe(secretD)
+  })
 })
